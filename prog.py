@@ -1,25 +1,24 @@
-# prog.py (updated)
+# prog.py
 import random
 import numpy as np
 
-# PID-регулятор
 class PIDController:
-    def __init__(self, kp, ki, kd):
-        self.kp = kp # чувствительность (пропорциональная)
-        self.ki = ki # накопление ошибки (интегральная)
-        self.kd = kd # реакция на изменения (дифференциальная)
-        # ошибки
-        self.prev_error = 0
-        self.integral = 0
+    def __init__(self, kp, ki, kd, dt=0.05):
+        self.kp = kp
+        self.ki = ki
+        self.kd = kd
+        self.dt = dt
+        self.prev_error = 0.0
+        self.integral = 0.0
 
-    def update(self, error, dt=0.1):
-        self.integral += error * dt # Накпление ошибки
-        derivative = (error - self.prev_error) / dt # Скоросить измение ошибки
-        output = self.kp * error + self.ki * self.integral + self.kd * derivative # Управляющий сигнал
+    def update(self, error):
+        self.integral += error * self.dt
+        derivative = (error - self.prev_error) / self.dt
+        output = self.kp * error + self.ki * self.integral + self.kd * derivative
         self.prev_error = error
-        return max(-1, min(1, output)) # Ограничение корректирующего сигнала
+        return max(-1.0, min(1.0, output))
 
-# Имитация работы датчиков
+
 class IRLineSensor:
     def __init__(self, n_sensors):
         self.n = n_sensors
@@ -37,39 +36,34 @@ class IRLineSensor:
         result = []
         for i in range(self.n):
             w, b = self.white[i], self.black[i]
-            value = (raw_values[i] - b) / (w - b + 1e-6) # нормализация
+            value = (raw_values[i] - b) / (w - b + 1e-6)
             result.append(max(0.0, min(1.0, value)))
         return result
 
-# Моторы
+
 class MotorPair:
     def drive(self, base_speed, diff):
         left = max(-1, min(1, base_speed - diff))
         right = max(-1, min(1, base_speed + diff))
-        return left, right  # Возвращаем для симуляции
+        return left, right
 
-# Состояние линии
-class TrackState:
-    def update(self, normalized_values):
-        avg = sum(normalized_values) / len(normalized_values)
-        return 0.2 <= avg <= 0.8
 
-# Основной класс робота с добавлением обхода препятствий
 class LineFollowerRobot:
-    def __init__(self, n_sensors=5):
+    def __init__(self, n_sensors=5, dt=0.05):
         self.sensor = IRLineSensor(n_sensors)
-        self.pid_line = PIDController(0.8, 0.0, 0.2)  # PID для линии
-        self.pid_obstacle = PIDController(1.0, 0.0, 0.5)  # PID для обхода
+        self.pid_line = PIDController(kp=1.4, ki=0.0, kd=0.5, dt=dt)
         self.motors = MotorPair()
-        self.track = TrackState()
-        self.mode = "line_following"  # Режимы: "line_following", "obstacle_avoidance"
-        self.obstacle_side = "left"  # Сторона обхода (left/right, можно рандомизировать)
-        self.safe_margin = 0.3  # Запас расстояния (м)
-        self.obstacle_radius = 0.0
-        self.bypass_radius = 0.0
-        self.bypass_angle = 0.0
-        self.initial_theta = 0.0
-        self.bypass_progress = 0.0
+
+        # Зоны принудительного манёвра
+        self.entry_turn_start = 3.0
+        self.entry_turn_end = 4.8
+        self.vertical_zone_start = 4.5
+        self.vertical_zone_end = 5.5
+        self.exit_turn_start = 5.5
+
+        self.obstacle_detection_dist = 1.4  # чуть раньше реагируем
+
+        self.state = "follow_main"
 
     def calibrate(self):
         white = [1.0] * self.sensor.n
@@ -77,47 +71,41 @@ class LineFollowerRobot:
         self.sensor.calibrate(white, black)
 
     def process_sensors(self, line_raw, dist_raw):
-        # Обработка сенсоров линии
         norm_line = self.sensor.read_normalized(line_raw)
-        
-        # Обработка дальномера
         dist, est_radius = dist_raw
-        obstacle_detected = dist < 1.0  # Порог обнаружения (м)
-        
+        obstacle_detected = dist < self.obstacle_detection_dist
         return norm_line, obstacle_detected, dist, est_radius
 
-    def compute_control(self, norm_line, obstacle_detected, dist, est_radius, current_theta):
-        if self.mode == "line_following":
-            if obstacle_detected:
-                # Переход в режим обхода
-                self.mode = "obstacle_avoidance"
-                self.obstacle_radius = est_radius
-                self.bypass_radius = est_radius + self.safe_margin
-                self.bypass_angle = np.pi  # Обход на 180 градусов (полукруг)
-                self.initial_theta = current_theta
-                self.bypass_progress = 0.0
-                # Выбор стороны: предположим left для простоты
-                self.obstacle_side = "left"
-            
-            # Вычисление для следования линии
+    def compute_control(self, norm_line, obstacle_detected, dist, est_radius, current_theta, current_x):
+        avg_sensor = sum(norm_line) / len(norm_line)
+
+        # === Переходы состояний ===
+        if self.state == "follow_main":
+            if obstacle_detected and self.entry_turn_start <= current_x <= self.entry_turn_end:
+                self.state = "forced_turn_right_entry"
+
+        elif self.state == "forced_turn_right_entry":
+            if avg_sensor < 0.65:  # надёжно потеряли основную линию
+                self.state = "follow_bypass"
+
+        elif self.state == "follow_bypass":
+            if current_x >= self.exit_turn_start and dist > 1.8:
+                self.state = "forced_turn_right_exit"
+
+        elif self.state == "forced_turn_right_exit":
+            if avg_sensor < 0.65:
+                self.state = "follow_main"
+
+        # === Управление ===
+        if self.state in ("forced_turn_right_entry", "forced_turn_right_exit"):
+            return 0.98, self.state  # очень сильный поворот вправо
+
+        elif self.state == "follow_bypass" and self.vertical_zone_start <= current_x <= self.vertical_zone_end:
+            return 0.0, self.state  # строго прямо на горизонтали
+
+        else:
+            # PID по линии
             position = sum((i - (self.sensor.n - 1)/2) * (1 - norm_line[i]) for i in range(self.sensor.n))
             error = position / ((self.sensor.n - 1)/2)
             pid_out = self.pid_line.update(error)
-            return pid_out, "line_following"
-
-        elif self.mode == "obstacle_avoidance":
-            # Обход по дуге с радиусом bypass_radius
-            # Упрощенная логика: поворот с постоянной угловой скоростью
-            angular_speed = 0.5 if self.obstacle_side == "left" else -0.5  # рад/с
-            self.bypass_progress += angular_speed * 0.05  # dt=0.05
-            
-            # Проверка завершения обхода
-            if abs(self.bypass_progress) >= self.bypass_angle:
-                self.mode = "line_following"
-                return 0.0, "line_following"  # Вернуться к линии
-            
-            # Для обхода: базовая скорость + дифференциал для поворота
-            turn_diff = angular_speed * 0.3 / 0.5  # wheel_base / base_speed
-            return turn_diff, "obstacle_avoidance"
-        
-        return 0.0, self.mode
+            return pid_out, self.state
